@@ -1,83 +1,73 @@
-[![CodeQL Security Scan](https://github.com/PicasoTheDeal/ZeroShadow/actions/workflows/codeql.yml/badge.svg)](https://github.com/PicasoTheDeal/ZeroShadow/actions/workflows/codeql.yml)
+[![CodeQL](https://github.com/PicasoTheDeal/ZeroShadow/actions/workflows/codeql.yml/badge.svg)](https://github.com/PicasoTheDeal/ZeroShadow/actions/workflows/codeql.yml)
 
 # ZeroShadow
 
-ZeroShadow is a low-level Linux user-space supervisor enforcing coarse-grained Control-Flow Integrity (CFI). It uses `ptrace` to single-step target threads, validating the instruction pointer (`RIP`) against known-executable memory boundaries dynamically extracted from `/proc/[pid]/maps`. Any execution jump to an unauthorized region (stack, heap, unmapped) results in immediate termination.
+Attaches to a running Linux process with `ptrace`, steps it one instruction at a time, and raises an alert if the instruction pointer leaves the memory regions that were executable when it attached.
 
-## Core Engine
+The idea is to notice when an exploit makes a program run code from the stack or heap. It is an early experiment, not a working defence. See [Limitations](#limitations).
 
-- **Execution Tracking:** A unified `waitpid` loop single-steps all active threads (`PTRACE_SINGLESTEP`). Every instruction boundary is verified.
-- **Dynamic Maps:** Parses `/proc/[pid]/maps` on attach. Intercepts `mmap`/`mprotect` syscalls via `PTRACE_O_TRACESYSGOOD` to track `PROT_EXEC` state changes live.
-- **Thread Lineage:** Enforces `PTRACE_O_TRACECLONE | FORK | VFORK`. Newly spawned threads are automatically trapped and added to the supervision loop before user-space code executes.
+## How it works
 
-## Hardened Syscall Interception (TOCTOU Mitigation)
+1. It checks that the binary you name is a valid ELF file with executable segments.
+2. It attaches to the PID and reads the executable regions from `/proc/<pid>/maps`.
+3. It steps the process with `PTRACE_SINGLESTEP`.
+4. After each step it reads the registers and checks that `RIP` is inside one of those regions.
+5. If it isn't, or the process hits a fatal signal such as `SIGSEGV`, it prints an alert and kills the process.
 
-Exploits often attempt to blind debuggers by blocking `SIGTRAP` or `SIGSEGV` via `rt_sigprocmask`. ZeroShadow intercepts this syscall and closes the Time-of-Check to Time-of-Use (TOCTOU) window:
+## Build
 
-1. Traps `rt_sigprocmask` on entry.
-2. Uses atomic `process_vm_readv` to pull the tracee's pending signal mask directly from memory.
-3. Strips the `SIGTRAP` and `SIGSEGV` bits locally.
-4. Pushes the sanitized mask back to the tracee via `process_vm_writev`.
-5. Resumes the syscall. The kernel consumes the clean mask. No race conditions, no blind spots.
-
-## Integration Guide
-
-### Method A: Passive Attachment
-
-Hot-attach to an already running production process. Extracts current memory boundaries and begins single-stepping instantly.
-```bash
-# Attach to active PID
-./ZeroShadow <target_pid> <binary_path>
-```
-### Method B: Active Launch
-
-Supervised spawn. ZeroShadow forks, the child calls PTRACE_TRACEME and executes the target binary. Catches the process at the very first instruction before any user-space code runs.
+You need x86-64 Linux, a C++17 compiler and Make.
 
 ```bash
-# Launch and trace
-./ZeroShadow /path/to/binary
+make ZeroShadow
 ```
 
-## Build & Project Structure
+Plain `make` fails at the moment, because it also tries to build two test files that are not in the repository.
 
-Requires a C++17 compiler and a Linux kernel (4.11+) supporting process_vm_writev.
+## Run
 
 ```bash
-make
+./ZeroShadow <pid> <path-to-binary>
 ```
 
-## Security Architecture & Permissions
-
-ZeroShadow operates as a low-level instrumentation engine. To maintain a verifiable ring of trust, the system boundaries and privileges are strictly mapped out below.
-
-### Required Linux Capabilities
-* **`CAP_SYS_PTRACE`**: Required if tracing external, already-running processes. ZeroShadow uses standard Linux process tracing mechanisms to read memory maps (`/proc/[pid]/maps`) and hook execution vectors. 
-* **Root Privileges**: `sudo` is only required if the target binary being analyzed requires root privileges itself, or when attaching to a process owned by another user.
-
-### What the Engine Does NOT Do
-* **No Network I/O**: The core engine (`libzeroshadow.so`) contains zero networking libraries. It cannot make external calls; phoning home is structurally impossible.
-* **No Arbitrary Persistence**: ZeroShadow does not write to system directories, modify initialization scripts, or create background daemons.
-
-### Modular Structure
-The codebase is decoupled into isolated, single-responsibility modules to ensure transparent code audits:
-1. `src/elf_parser.cpp`: Purely reads and maps ELF structures into memory. It possesses no execution or tracing logic.
-2. `src/tracer.cpp`: Handles the low-level breakpoint placement and registers tracking. It relies entirely on the parsed data from the parser.
-3. `src/main.cpp`: The CLI interface wrapper that drives the underlying modules.
+For example:
 
 ```bash
-.
-├── include
-│   ├── elf_parser.hpp   # PT_LOAD execution extraction
-│   └── tracer.hpp       # supervisor architecture and state management
-├── Makefile
-├── README.md
-└── src
-    ├── elf_parser.cpp
-    ├── main.cpp         # entry point and argument routing
-    └── tracer.cpp       # ptrace loop, syscall interception, and CFI enforcement
+sleep 300 &
+sudo ./ZeroShadow $! /usr/bin/sleep
 ```
 
-## The Journey / Build Process
+Attaching usually needs root or `CAP_SYS_PTRACE`. **Only use it on processes you can afford to lose**, because an alert kills the target.
 
-* **Start of the build:** [Post #313](https://t.me/Tetstack/313)
-* **Finalizing the Alpha:** [Post #437](https://t.me/Tetstack/437)
+## Limitations
+
+- **It can only attach to a running process.** There is no launch mode.
+- **Only the main thread is followed at attach time.** Other threads that already exist are not checked.
+- **New executable memory is not learned.** A library loaded after attaching, or JIT code, can cause a false alert.
+- **The system call handling does not take effect yet.** The code for `rt_sigprocmask`, `mmap` and `mprotect` relies on syscall stops, which `PTRACE_SINGLESTEP` does not produce.
+- **It cannot detect ROP or other code reuse**, because that runs code from regions that are allowed.
+- Single-stepping makes the target very slow.
+- There are no automated tests yet.
+
+## Next steps
+
+- Handle system calls so new executable mappings are tracked
+- Attach to every existing thread through `/proc/<pid>/task`
+- Add a launch mode
+- Add a small vulnerable program and a test that proves detection works
+
+## Layout
+
+| Path | What it is |
+| --- | --- |
+| `src/main.cpp` | Command line |
+| `src/elf_parser.cpp` | Reads executable segments from the ELF file |
+| `src/tracer.cpp` | Attach, single-step loop and checks |
+
+## Build log
+
+Notes from when I built it: [start](https://t.me/Tetstack/313), [alpha](https://t.me/Tetstack/437).
+
+## License
+
+MIT, see [LICENSE](LICENSE).
