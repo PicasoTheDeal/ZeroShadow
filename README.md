@@ -19,10 +19,8 @@ The idea is to notice when an exploit makes a program run code from the stack or
 You need x86-64 Linux, a C++17 compiler and Make.
 
 ```bash
-make ZeroShadow
+make
 ```
-
-Plain `make` fails at the moment, because it also tries to build two test files that are not in the repository.
 
 ## Run
 
